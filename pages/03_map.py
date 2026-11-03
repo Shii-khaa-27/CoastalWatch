@@ -1,4 +1,8 @@
-import json
+"""
+pages/03_map.py  —  Country-level choropleth map
+Aggregates station readings per country → shaded regions.
+Robust country-name alias matching so England/UK, USA, Ireland, China etc. all resolve.
+"""
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -6,9 +10,12 @@ import pydeck as pdk
 import requests
 
 from core.processor import param_status, get_stats
+from core.theme import apply_ocean_theme, render_large_table, kpi_box
 
 st.set_page_config(page_title="Station Map · CoastalWatch", page_icon="🗺️", layout="wide")
+apply_ocean_theme()
 
+# ── guard ──────────────────────────────────────────────────────────────────────
 if "df" not in st.session_state or "schema" not in st.session_state:
     st.warning("⚠️ Upload a dataset on the Home page first.")
     st.stop()
@@ -19,8 +26,14 @@ metrics = schema.get("metrics", {})
 metric_keys = [k for k in metrics if k in df.columns and df[k].notna().sum() > 0]
 
 st.title("🗺️ Water Quality Map")
-st.caption("Countries shaded by overall water quality — select a country card for station detail.")
+st.markdown(
+    "<div style='font-size:1.25rem;color:#cbd5e1;font-weight:500;margin-top:-8px;margin-bottom:18px;'>"
+    "Countries shaded by overall water quality — select a country card for station detail."
+    "</div>",
+    unsafe_allow_html=True,
+)
 
+# ── sidebar ────────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.header("⚙️ Settings")
     colour_options  = ["Overall Quality"] + [metrics[k].get("label", k) for k in metric_keys]
@@ -31,7 +44,7 @@ with st.sidebar:
     )
     if "waterbody_type" in df.columns and df["waterbody_type"].nunique() > 1:
         depth_opts = ["All"] + sorted(df["waterbody_type"].dropna().unique().tolist())
-        sel_depth  = st.selectbox("Depth / Layer", depth_opts)
+        sel_depth  = st.selectbox("Waterbody / Layer", depth_opts)
     else:
         sel_depth = "All"
     map_style = st.selectbox(
@@ -46,6 +59,7 @@ with st.sidebar:
         "road":      "mapbox://styles/mapbox/streets-v11",
     }[map_style]
 
+# ── constants ──────────────────────────────────────────────────────────────────
 STATUS_ORDER = {"Poor": 0, "Moderate": 1, "Safe": 2, "Unknown": 3}
 STATUS_COLOR_RGBA = {
     "Poor":     [239, 68,  68,  200],
@@ -58,12 +72,12 @@ STATUS_HEX = {
     "Safe": "#22c55e", "Unknown":  "#94a3b8",
 }
 
-# Maps common shorthand → GeoJSON "ADMIN" field name (Natural Earth)
+# ── country name alias table ───────────────────────────────────────────────────
 COUNTRY_ALIASES: dict[str, str] = {
-    # English shorthand → full ADMIN name
     "USA":                        "United States of America",
     "US":                         "United States of America",
     "UNITED STATES":              "United States of America",
+    "UNITED STATES OF AMERICA":   "United States of America",
     "AMERICA":                    "United States of America",
     "UK":                         "United Kingdom",
     "GREAT BRITAIN":              "United Kingdom",
@@ -157,7 +171,6 @@ COUNTRY_ALIASES: dict[str, str] = {
     "OMAN":                       "Oman",
     "YEMEN":                      "Yemen",
     "SRI LANKA":                  "Sri Lanka",
-    "MYANMAR":                    "Myanmar",
     "CAMBODIA":                   "Cambodia",
     "LAOS":                       "Laos",
     "NEPAL":                      "Nepal",
@@ -189,16 +202,19 @@ COUNTRY_ALIASES: dict[str, str] = {
 def _resolve_country(name: str) -> str:
     """Normalize a country name from data → GeoJSON ADMIN name."""
     upper = name.strip().upper()
-    return COUNTRY_ALIASES.get(upper, name.strip())  # fallback: use as-is
+    return COUNTRY_ALIASES.get(upper, name.strip())
 
 
+# ── filter by depth ────────────────────────────────────────────────────────────
 work = df.copy()
 if sel_depth != "All" and "waterbody_type" in work.columns:
     work = work[work["waterbody_type"] == sel_depth]
 if work.empty:
-    st.error("No data for the selected depth/layer.")
+    st.error("No data for the selected waterbody/layer.")
     st.stop()
 
+
+# ── aggregate per country ──────────────────────────────────────────────────────
 @st.cache_data(show_spinner=False)
 def build_country_summary(data_hash: str, _work: pd.DataFrame,
                           colour_by: str | None) -> pd.DataFrame:
@@ -207,7 +223,6 @@ def build_country_summary(data_hash: str, _work: pd.DataFrame,
         country = _resolve_country(str(country_raw))
         worst   = "Unknown"
         c_val   = None
-        param_lines = []
 
         for key in metric_keys:
             if key not in grp.columns:
@@ -217,12 +232,6 @@ def build_country_summary(data_hash: str, _work: pd.DataFrame,
                 continue
             mean_val = float(vals.mean())
             status, _ = param_status(key, mean_val, schema)
-            label = metrics[key].get("label", key)
-            unit  = metrics[key].get("unit", "")
-            shex  = STATUS_HEX.get(status, "#94a3b8")
-            param_lines.append(
-                f"{metrics[key].get('icon','•')} {label}: {mean_val:.3f} {unit} [{status}]"
-            )
             if STATUS_ORDER.get(status, 3) < STATUS_ORDER.get(worst, 3):
                 worst = status
             if key == colour_by:
@@ -230,17 +239,17 @@ def build_country_summary(data_hash: str, _work: pd.DataFrame,
 
         rows.append({
             "country_raw": str(country_raw),
-            "country":     country,           # resolved GeoJSON name
+            "country":     country,
             "status":      worst,
             "color":       STATUS_COLOR_RGBA.get(worst, STATUS_COLOR_RGBA["Unknown"]),
-            "n_stations":  grp["location"].nunique(),
-            "n_records":   len(grp),
+            "n_stations":  int(grp["location"].nunique()),
+            "n_records":   int(len(grp)),
             "date_from":   grp["date"].min().strftime("%Y-%m-%d") if "date" in grp.columns else "?",
             "date_to":     grp["date"].max().strftime("%Y-%m-%d") if "date" in grp.columns else "?",
             "colour_val":  c_val,
         })
 
-    cdf = pd.DataFrame(rows)
+    cdf = pd.DataFrame(rows).sort_values("n_records", ascending=False).reset_index(drop=True)
 
     if colour_by and not cdf.empty and cdf["colour_val"].notna().any():
         vals = cdf["colour_val"].dropna()
@@ -255,10 +264,15 @@ def build_country_summary(data_hash: str, _work: pd.DataFrame,
                     [245,158,11,200] if norm > 0.3 else [239,68,68,200])
         cdf["color"] = cdf["colour_val"].apply(_gc)
 
-    return cdf.reset_index(drop=True)
+    return cdf
 
 
-_hash = str(len(work)) + str(sorted(work.columns.tolist())) + str(sel_depth) + str(colour_by)
+_hash = (
+    str(len(work))
+    + str(work["country"].value_counts().to_dict() if "country" in work.columns else "")
+    + str(sel_depth)
+    + str(colour_by)
+)
 with st.spinner("Building country summary…"):
     country_df = build_country_summary(_hash, work, colour_by)
 
@@ -266,47 +280,50 @@ if country_df.empty:
     st.error("No country data found. Make sure your dataset has a 'country' column.")
     st.stop()
 
-n_safe = (country_df["status"] == "Safe").sum()
-n_mod  = (country_df["status"] == "Moderate").sum()
-n_poor = (country_df["status"] == "Poor").sum()
+# ── KPI strip ──────────────────────────────────────────────────────────────────
+n_safe = int((country_df["status"] == "Safe").sum())
+n_mod  = int((country_df["status"] == "Moderate").sum())
+n_poor = int((country_df["status"] == "Poor").sum())
 
 k1, k2, k3, k4, k5 = st.columns(5)
-k1.metric("Countries", len(country_df))
-k1.metric("Stations",  int(country_df["n_stations"].sum()))
-for col, label, val, color in [
-    (k2, "🟢 Safe",     n_safe, "#22c55e"),
-    (k3, "🟡 Moderate", n_mod,  "#f59e0b"),
-    (k4, "🔴 Poor",     n_poor, "#ef4444"),
-]:
-    col.markdown(
-        f"<div style='text-align:center;padding:10px'>"
-        f"<div style='font-size:.75rem;color:#64748b'>{label}</div>"
-        f"<div style='font-size:1.8rem;font-weight:800;color:{color}'>{val}</div>"
-        f"</div>", unsafe_allow_html=True,
-    )
+with k1:
+    st.markdown(kpi_box("Countries", f"{len(country_df):,}", value_size="1.95rem"), unsafe_allow_html=True)
+with k2:
+    st.markdown(kpi_box("Stations", f"{int(country_df['n_stations'].sum()):,}", value_size="1.95rem"), unsafe_allow_html=True)
+with k3:
+    st.markdown(kpi_box("🟢 Safe", f"{n_safe:,}", color="#22c55e", value_size="1.95rem"), unsafe_allow_html=True)
+with k4:
+    st.markdown(kpi_box("🟡 Moderate", f"{n_mod:,}", color="#f59e0b", value_size="1.95rem"), unsafe_allow_html=True)
+with k5:
+    st.markdown(kpi_box("🔴 Poor", f"{n_poor:,}", color="#ef4444", value_size="1.95rem"), unsafe_allow_html=True)
 
 st.markdown("---")
 
+# ── country cards ──────────────────────────────────────────────────────────────
 st.subheader("🌍 Countries")
 
 n_cols    = min(len(country_df), 5)
 card_cols = st.columns(n_cols)
-selected_country = st.session_state.get("selected_country", country_df.iloc[0]["country_raw"])
+valid_countries = country_df["country_raw"].tolist()
+default_sel = st.session_state.get("selected_country", valid_countries[0])
+if default_sel not in valid_countries:
+    default_sel = valid_countries[0]
+selected_country = default_sel
 
 for i, (_, row) in enumerate(country_df.iterrows()):
-    col   = card_cols[i % n_cols]
-    color = STATUS_HEX.get(row["status"], "#94a3b8")
+    col    = card_cols[i % n_cols]
+    color  = STATUS_HEX.get(row["status"], "#94a3b8")
     is_sel = row["country_raw"] == selected_country
-    border = f"3px solid {color}" if is_sel else f"1px solid {color}44"
-    bg     = f"{color}22"         if is_sel else f"{color}0d"
+    border = f"3px solid {color}" if is_sel else f"1.5px solid {color}66"
+    bg     = f"{color}28"         if is_sel else f"{color}14"
     with col:
         st.markdown(
-            f"<div style='background:{bg};border:{border};border-radius:12px;"
-            f"padding:12px;text-align:center;margin-bottom:8px'>"
-            f"<div style='font-size:.78rem;font-weight:700;color:#e2e8f0'>{row['country_raw']}</div>"
-            f"<div style='font-size:1.1rem;font-weight:800;color:{color};margin:4px 0'>{row['status']}</div>"
-            f"<div style='font-size:.68rem;color:#64748b'>"
-            f"{row['n_stations']} station{'s' if row['n_stations']!=1 else ''} · {row['n_records']:,} records</div>"
+            f"<div style='background:{bg};border:{border};border-radius:14px;"
+            f"padding:18px 14px;text-align:center;margin-bottom:10px;box-shadow:0 4px 16px rgba(0,0,0,0.22)'>"
+            f"<div style='font-size:1.3rem;font-weight:800;color:#f8fafc'>{row['country_raw']}</div>"
+            f"<div style='font-size:1.55rem;font-weight:800;color:{color};margin:6px 0'>{row['status']}</div>"
+            f"<div style='font-size:1.0rem;color:#cbd5e1;font-weight:600'>"
+            f"{row['n_stations']:,} station{'s' if row['n_stations']!=1 else ''} · {row['n_records']:,} records</div>"
             f"</div>", unsafe_allow_html=True,
         )
         if st.button("Select", key=f"sel_{row['country_raw']}", use_container_width=True):
@@ -315,6 +332,7 @@ for i, (_, row) in enumerate(country_df.iterrows()):
 
 st.markdown("---")
 
+# ── GeoJSON choropleth ─────────────────────────────────────────────────────────
 st.subheader("🗺️ Map")
 
 @st.cache_data(show_spinner=False)
@@ -329,15 +347,14 @@ def load_world_geojson() -> dict:
 with st.spinner("Loading world map…"):
     world_geo = load_world_geojson()
 
-# build lookup by resolved country name (UPPER)
-status_lookup = {row["country"].upper(): row["status"] for _, row in country_df.iterrows()}
-color_lookup  = {row["country"].upper(): row["color"]  for _, row in country_df.iterrows()}
+status_lookup  = {row["country"].upper(): row["status"]      for _, row in country_df.iterrows()}
+color_lookup   = {row["country"].upper(): row["color"]       for _, row in country_df.iterrows()}
+raw_lookup     = {row["country"].upper(): row["country_raw"] for _, row in country_df.iterrows()}
+records_lookup = {row["country"].upper(): row["n_records"]   for _, row in country_df.iterrows()}
 
-# annotate GeoJSON — try ADMIN, then NAME, then ISO_A3
 features = []
 for feat in world_geo.get("features", []):
     props = feat.get("properties", {})
-    # try multiple property keys that Natural Earth uses
     candidates = [
         props.get("ADMIN", ""),
         props.get("name", ""),
@@ -345,13 +362,17 @@ for feat in world_geo.get("features", []):
         props.get("NAME_LONG", ""),
         props.get("FORMAL_EN", ""),
     ]
-    matched_status = "Unknown"
-    matched_color  = STATUS_COLOR_RGBA["Unknown"]
+    matched_status  = "Unknown"
+    matched_color   = STATUS_COLOR_RGBA["Unknown"]
+    matched_raw     = props.get("ADMIN") or props.get("name") or ""
+    matched_records = 0
+
     for cand in candidates:
-        key = cand.upper()
+        key = str(cand).upper()
         if key in status_lookup:
-            matched_status = status_lookup[key]
-            matched_color  = color_lookup[key]
+            matched_status  = status_lookup[key]
+            matched_color   = color_lookup[key]
+            matched_raw     = f"{raw_lookup[key]} ({matched_records or records_lookup[key]:,} records)"
             break
 
     feat = dict(feat)
@@ -359,7 +380,7 @@ for feat in world_geo.get("features", []):
         **props,
         "color":  matched_color,
         "status": matched_status,
-        "label":  props.get("ADMIN") or props.get("name") or "",
+        "label":  matched_raw,
     }
     features.append(feat)
 
@@ -378,13 +399,10 @@ geojson_layer = pdk.Layer(
     highlight_color=[255, 255, 255, 50],
 )
 
-lat_center = float(work["lat"].mean()) if "lat" in work.columns and work["lat"].notna().any() else 20.0
-lon_center = float(work["lon"].mean()) if "lon" in work.columns and work["lon"].notna().any() else 0.0
-
 st.pydeck_chart(
     pdk.Deck(
         layers=[geojson_layer],
-        initial_view_state=pdk.ViewState(latitude=lat_center, longitude=lon_center, zoom=2, pitch=0),
+        initial_view_state=pdk.ViewState(latitude=30.0, longitude=10.0, zoom=1.6, pitch=0),
         map_style=map_style_url,
         tooltip={
             "html": "<b>{properties.label}</b><br>Status: <b>{properties.status}</b>",
@@ -405,15 +423,20 @@ else:
 
 st.markdown("---")
 
+# ── country summary table ──────────────────────────────────────────────────────
 st.subheader("📋 Country Summary")
 tbl = country_df[["country_raw","status","n_stations","n_records","date_from","date_to"]].rename(columns={
     "country_raw":"Country","status":"Quality","n_stations":"Stations",
     "n_records":"Records","date_from":"From","date_to":"To",
 })
-st.dataframe(tbl, hide_index=True, use_container_width=True)
+tbl_display = tbl.copy()
+tbl_display["Stations"] = tbl_display["Stations"].map(lambda x: f"{int(x):,}")
+tbl_display["Records"]  = tbl_display["Records"].map(lambda x: f"{int(x):,}")
+render_large_table(tbl_display)
 
 st.markdown("---")
 
+# ── station drill-down ─────────────────────────────────────────────────────────
 st.subheader(f"🔍 Station Detail — {selected_country}")
 
 country_stations = sorted(
@@ -421,7 +444,6 @@ country_stations = sorted(
 ) if "country" in work.columns else []
 
 if not country_stations:
-    # fallback: match on resolved name
     resolved = _resolve_country(selected_country)
     country_stations = sorted(
         work[work["country"].apply(_resolve_country) == resolved]["location"].unique().tolist()
@@ -436,27 +458,35 @@ else:
 
     meta = stats.get("_meta", {})
     sc1, sc2, sc3, sc4 = st.columns(4)
-    sc1.metric("Records",    meta.get("n", "—"))
-    sc2.metric("From",       meta.get("date_from", "—"))
-    sc3.metric("To",         meta.get("date_to", "—"))
-    sc4.metric("Water Type", meta.get("waterbody", "—"))
+    n_rec = meta.get("n", "—")
+    with sc1:
+        st.markdown(kpi_box("Records", f"{n_rec:,}" if isinstance(n_rec, int) else str(n_rec), value_size="1.9rem"), unsafe_allow_html=True)
+    with sc2:
+        st.markdown(kpi_box("From", str(meta.get("date_from", "—")), value_size="1.9rem"), unsafe_allow_html=True)
+    with sc3:
+        st.markdown(kpi_box("To", str(meta.get("date_to", "—")), value_size="1.9rem"), unsafe_allow_html=True)
+    with sc4:
+        st.markdown(kpi_box("Water Type", str(meta.get("waterbody", "—")), value_size="1.9rem"), unsafe_allow_html=True)
+
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
     avail_s = [(k, v) for k, v in stats.items() if k != "_meta" and isinstance(v, dict)]
     if avail_s:
         dcols = st.columns(min(len(avail_s), 5))
-        for col, (key, val) in zip(dcols, avail_s):
-            meta_m  = metrics.get(key, {})
+        for idx, (key, val) in enumerate(avail_s):
+            col    = dcols[idx % len(dcols)]
+            meta_m = metrics.get(key, {})
             status, sc_col = param_status(key, val["latest"], schema)
-            t_icon  = "↑" if val["trend"] > 1e-5 else ("↓" if val["trend"] < -1e-5 else "→")
+            t_icon = "↑" if val["trend"] > 1e-5 else ("↓" if val["trend"] < -1e-5 else "→")
             col.markdown(
-                f"<div style='background:{sc_col}18;border:1px solid {sc_col}55;"
-                f"border-radius:10px;padding:12px;text-align:center'>"
-                f"<div style='font-size:.68rem;color:#64748b;text-transform:uppercase'>"
+                f"<div style='background:{sc_col}20;border:1.5px solid {sc_col}66;"
+                f"border-radius:14px;padding:18px 14px;text-align:center;margin-bottom:12px'>"
+                f"<div style='font-size:1.0rem;color:#cbd5e1;font-weight:700;text-transform:uppercase'>"
                 f"{meta_m.get('icon','')} {meta_m.get('label',key)}</div>"
-                f"<div style='font-size:1.4rem;font-weight:800;color:{sc_col}'>{val['latest']:.3f}</div>"
-                f"<div style='font-size:.68rem;color:{sc_col}'>{status} {t_icon}</div>"
-                f"<div style='font-size:.62rem;color:#64748b'>"
+                f"<div style='font-size:2.05rem;font-weight:800;color:{sc_col};margin:6px 0'>{val['latest']:.3f}</div>"
+                f"<div style='font-size:1.05rem;color:{sc_col};font-weight:700'>{status} {t_icon}</div>"
+                f"<div style='font-size:0.95rem;color:#e2e8f0;margin-top:4px'>"
                 f"min {val['min']:.3f} · max {val['max']:.3f}</div>"
-                f"<div style='font-size:.62rem;color:#475569'>{meta_m.get('unit','')}</div>"
+                f"<div style='font-size:0.9rem;color:#94a3b8;margin-top:2px'>{meta_m.get('unit','')}</div>"
                 f"</div>", unsafe_allow_html=True,
             )
